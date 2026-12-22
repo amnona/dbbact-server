@@ -1,9 +1,8 @@
 [tool.commitizen]
 name = "cz_conventional_commits"
-version = "1.12.3"
+version = "2024.8.30"
 update_changelog_on_bump = true
 tag_format = "v$version"
 version_files = [
-    "ezcalour_module/__init__.py:__version__",
-    "setup.py:version"
+    "dbbact_server/__init__.py:__version__"
 ]
