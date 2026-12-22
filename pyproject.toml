@@ -1,6 +1,6 @@
 [tool.commitizen]
 name = "cz_conventional_commits"
-version = "2024.8.30"
+version = "2026.12.22"
 update_changelog_on_bump = true
 tag_format = "v$version"
 version_files = [
