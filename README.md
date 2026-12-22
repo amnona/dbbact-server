@@ -82,6 +82,6 @@ NOTE: the default port for dbbact-server should be 5001
 ```
 gunicorn 'dbbact_server.Server_Main:gunicorn(debug_level=5, seq_trans_api=None)' -b 127.0.0.1:5001 --workers 4 --name=dbbact-rest-api --timeout 300 --reload
 ```
-`seq_trans_api=None` turns off the [sequence translator](https://github.com/amnona/dbbact-sequence-translator), which links sequences from different primer regions. Without it, sequence queries fail unless the sequence translator is running (by default at http://127.0.0.1:5021 for the `main` server type).
+`seq_trans_api=None` turns off the [sequence translator](https://github.com/amnona/dbbact-sequence-translator), which links sequences from different primer regions. If you run the sequence translator, omit it (the default address is http://127.0.0.1:5021 for the `main` server type). If the sequence translator is enabled but not running, the server logs a warning and returns only exact sequence matches.
 
 To check that the server is working, open http://127.0.0.1:5001/stats/stats

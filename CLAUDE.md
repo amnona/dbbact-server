@@ -63,7 +63,13 @@ cd test   # the script uses paths relative to test/
 - An all-digits input is treated as a Greengenes id. If `dbname` is set, the input is a SILVA/whole-seq id.
 - The hot lookups use prepared statements created by `dbannotations._prepare_queries()`. Prepared statements do not persist across connections, so each request re-prepares them.
 
-**Sequence translator.** A separate service (the `dbbact-sequence-translator` repo) links sequences from different primer regions through whole-sequence databases (SILVA). New sequences are queued for it with `POST {api}/add_sequences_to_queue`. Lookups extend the exact matches with `/get_ids_for_seqs`. These calls have no exception handling. If the translator address is set but the service is not running, sequence endpoints return 500, so pass `seq_trans_api=None` to run without it. An unrecognized `DBBACT_SERVER_TYPE` also turns the translator off.
+**Sequence translator.** A separate service (the `dbbact-sequence-translator` repo) links sequences from different primer regions through whole-sequence databases (SILVA). New sequences are queued for it with `POST {api}/add_sequences_to_queue`. Lookups extend the exact matches with `/get_ids_for_seqs`. All translator calls go through `dbsequences._call_seq_translator()`, which never raises. It returns `(err, response)` and uses `SEQ_TRANSLATOR_TIMEOUT` (5 s to connect, 120 s to answer).
+- If the translator is down, times out or returns an error, lookups fall back to exact matches only.
+- `AddSequences` still adds the sequences and logs a level-8 warning; to queue them later, run the translator's `scripts/import_all_seqs.py`.
+- `get_whole_seq_taxonomy` and `get_species_seqs` return a 400 error, since only the translator has that data.
+- `/add_sequences_to_queue` replies with plain text (`ok`), not JSON, so it is called with `parse_json=False`.
+
+Pass `seq_trans_api=None` to run without the translator. An unrecognized `DBBACT_SERVER_TYPE` also turns it off.
 
 **Ontology and annotations.**
 - An annotation links an experiment, its sequences, and a list of `(detail, term)` pairs, where detail is `all`/`high`/`low`.
