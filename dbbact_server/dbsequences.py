@@ -10,6 +10,56 @@ from . import dbannotations
 # used for fast searching of sub sequences
 SEED_SEQ_LEN = 100
 
+# timeouts (seconds) for calls to the sequence translator rest-api: (connect, read)
+# the connect timeout is short so we fall back quickly when the translator is down;
+# the read timeout only protects against a translator that accepted the request but hangs
+SEQ_TRANSLATOR_TIMEOUT = (5, 120)
+
+
+def _call_seq_translator(seq_translate_api, endpoint, data, parse_json=True):
+    '''Send a POST request to the sequence translator rest-api.
+    Never raises: if the translator is not running, times out or returns an error,
+    returns an error message so the caller can fall back to working without translation.
+
+    Parameters
+    ----------
+    seq_translate_api: str or None
+        address of the sequence translator rest-api (e.g. 'http://127.0.0.1:5021'). None if translation is disabled.
+    endpoint: str
+        the translator endpoint (e.g. '/get_ids_for_seqs')
+    data: dict
+        the json data to send
+    parse_json: bool, optional
+        True to parse the response as json. False for endpoints that return plain text (e.g. '/add_sequences_to_queue' returns 'ok')
+
+    Returns
+    -------
+    err: str
+        empty ('') if ok, otherwise the error encountered
+    res: dict or str or None
+        the json response of the translator (or the response text if parse_json=False). None if error
+    '''
+    if seq_translate_api is None:
+        return 'sequence translator is not enabled on this server', None
+    try:
+        res = requests.post(seq_translate_api + endpoint, json=data, timeout=SEQ_TRANSLATOR_TIMEOUT)
+    except requests.exceptions.RequestException as e:
+        msg = 'sequence translator at %s is not available (%s)' % (seq_translate_api, type(e).__name__)
+        debug(7, '%s: %s' % (msg, e))
+        return msg, None
+    if not res.ok:
+        msg = 'sequence translator %s failed with status %d: %s' % (endpoint, res.status_code, res.text[:500])
+        debug(7, msg)
+        return msg, None
+    if not parse_json:
+        return '', res.text
+    try:
+        return '', res.json()
+    except ValueError as e:
+        msg = 'sequence translator %s returned an invalid response: %s' % (endpoint, e)
+        debug(7, msg)
+        return msg, None
+
 
 def AddSequences(con, cur, sequences, taxonomies=None, ggids=None, primer='V4', commit=True, seq_translate_api=None):
     """
@@ -82,11 +132,12 @@ def AddSequences(con, cur, sequences, taxonomies=None, ggids=None, primer='V4', 
 
         if seq_translate_api is not None:
             debug(1, 'adding sequence to sequence translator queue')
-            res = requests.post(seq_translate_api + '/add_sequences_to_queue', json={'seq_info': seqs_to_add_to_translator})
-            if not res.ok:
-                msg = 'add new sequences to sequence translator failed. error: %s' % res.content
-                debug(7, msg)
-                return msg, None
+            err, res = _call_seq_translator(seq_translate_api, '/add_sequences_to_queue', {'seq_info': seqs_to_add_to_translator}, parse_json=False)
+            if err:
+                # do not fail the addition - the sequences are added to dbBact without being linked to other regions.
+                # to link them later, run scripts/import_all_seqs.py from dbbact-sequence-translator once it is running.
+                debug(8, 'sequence translator not available - %d new sequences were not queued for translation. '
+                         'run dbbact-sequence-translator scripts/import_all_seqs.py when it is back. error: %s' % (len(seqs_to_add_to_translator), err))
         else:
             debug(5, 'sequence translator not activated for add_sequence')
 
@@ -260,19 +311,19 @@ def GetSequencesIds(con, cur, sequences, idprimer=None, no_shorter=False, no_lon
     if seq_translate_api is not None:
         if dbname is None:
             debug(2, 'translating %d sequences to other regions' % len(sequences))
-            res = requests.post(seq_translate_api + '/get_ids_for_seqs', json={'sequences': sequences})
+            err, res = _call_seq_translator(seq_translate_api, '/get_ids_for_seqs', {'sequences': sequences})
         else:
             debug(2, 'getting dbids from wholeseq ids for %d sequences' % len(sequences))
-            res = requests.post(seq_translate_api + '/get_dbbact_ids_from_wholeseq_ids', json={'whole_seq_ids': sequences, 'dbname': dbname})
-        if res.ok:
-            trans_ids = res.json()['dbbact_ids']
-            debug(2, 'got %d ids from sequence translator' % len(trans_ids))
+            err, res = _call_seq_translator(seq_translate_api, '/get_dbbact_ids_from_wholeseq_ids', {'whole_seq_ids': sequences, 'dbname': dbname})
+        if err:
+            # fall back to the matches without translation
+            debug(7, 'sequence translation failed. returning only exact matches. error: %s' % err)
         else:
-            debug(5, 'got error from sequence translator: %s' % res.content)
-            trans_ids = []
-        # and merge the ids
-        for cidx in range(len(sequences)):
-            sids[cidx].extend(trans_ids[cidx])
+            trans_ids = res['dbbact_ids']
+            debug(2, 'got %d ids from sequence translator' % len(trans_ids))
+            # and merge the ids
+            for cidx in range(len(sequences)):
+                sids[cidx].extend(trans_ids[cidx])
     else:
         debug(2, 'not translating %d sequences' % len(sequences))
     return '', sids
@@ -373,16 +424,15 @@ def GetSequenceId(con, cur, sequence, idprimer=None, no_shorter=False, no_longer
     if seq_translate_api is not None:
         if dbname is None:
             debug(2, 'translating sequence to other regions')
-            res = requests.post(seq_translate_api + '/get_ids_for_seqs', json={'sequences': [sequence]})
+            err, res = _call_seq_translator(seq_translate_api, '/get_ids_for_seqs', {'sequences': [sequence]})
         else:
             debug(2, 'getting dbids from wholeseq ids')
-            res = requests.post(seq_translate_api + '/get_dbbact_ids_from_wholeseq_ids', json={'whole_seq_ids': [sequence], 'dbname': dbname})
-        if res.ok:
-            trans_ids = res.json()['dbbact_ids'][0]
+            err, res = _call_seq_translator(seq_translate_api, '/get_dbbact_ids_from_wholeseq_ids', {'whole_seq_ids': [sequence], 'dbname': dbname})
+        if err:
+            # fall back to the matches without translation
+            debug(7, 'sequence translation failed. returning only exact matches. error: %s' % err)
         else:
-            debug(5, 'got error from sequence translator: %s' % res.content)
-            trans_ids = []
-        sid.extend(trans_ids)
+            sid.extend(res['dbbact_ids'][0])
     else:
         debug(2, 'not translating')
 
@@ -1080,12 +1130,12 @@ def get_whole_seq_taxonomy(con, cur, sequence, seq_translate_api):
         fullnames - the full taxonomy string (i.e.   'fj506124.1.1377 bacteria;firmicutes;clostridia;clostridiales;lachnospiraceae;lachnoclostridium;uncultured bacterium',)
         ids - the silva ids (i.e. fj506124)
     '''
-    res = requests.post(seq_translate_api + '/get_whole_seq_taxonomy', json={'sequence': sequence})
-    if not res.ok:
-        msg = 'failed to get whole seq taxonomies for sequence. error: %s' % res.content
+    # this information exists only in the sequence translator, so there is nothing to fall back to
+    err, res = _call_seq_translator(seq_translate_api, '/get_whole_seq_taxonomy', {'sequence': sequence})
+    if err:
+        msg = 'failed to get whole seq taxonomies for sequence. error: %s' % err
         debug(7, msg)
         return msg, [], [], [], []
-    res = res.json()
     ids = res['ids']
     species = res['species']
     names = res['names']
@@ -1111,13 +1161,14 @@ def get_species_seqs(con, cur, species, seq_translate_api):
         the matching sequences
     '''
     debug(2, 'get_species_seqs for %s' % species)
-    res = requests.post(seq_translate_api + '/get_species_seqs', json={'species': species})
-    if not res.ok:
-        msg = 'failed to get matching sequence translator sequences. error: %s' % res.content
+    # this information exists only in the sequence translator, so there is nothing to fall back to
+    err, res = _call_seq_translator(seq_translate_api, '/get_species_seqs', {'species': species})
+    if err:
+        msg = 'failed to get matching sequence translator sequences. error: %s' % err
         debug(3, msg)
         return msg, [], []
 
-    ids = res.json()['ids']
+    ids = res['ids']
     debug(2, 'found %d seqs' % len(ids))
     return '', ids, ids
 

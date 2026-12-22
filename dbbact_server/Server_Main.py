@@ -199,10 +199,10 @@ def gunicorn(server_type=None, pg_host=None, pg_port=None, pg_db=None, pg_user=N
         None to use the DBBACT_SERVER_TYPE environment variable instead
     pg_host, pg_port, pg_db, pg_user, pg_pwd: str or None, optional
         str to override the env. variable and server_type selected postgres connection parameters
-    seq_trans_api: str or None or False, optional
+    seq_trans_api: str or True or None, optional
         if str, use the sequence translator rest api from this address (e,g, 'http://127.0.0.1:5021')
-        if True, use the server type default value
-        if None, do not use sequence translator to link sequences across different primer regions
+        if True (default), use the DBBACT_SEQUENCE_TRANSLATOR_ADDR environment variable if set, otherwise the server type default value
+        if None (or False), do not use sequence translator to link sequences across different primer regions
 
     debug_level: int, optional
         The minimal level of debug messages to log (10 is max, ~5 is equivalent to warning)
@@ -226,11 +226,16 @@ def gunicorn(server_type=None, pg_host=None, pg_port=None, pg_db=None, pg_user=N
     if pg_user is not None:
         app.config['DBBACT_POSTGRES_USER'] = pg_user
     if pg_pwd is not None:
-        app.config['DBBACT_POSTGRES_PASSWORD'] = pg_user
+        app.config['DBBACT_POSTGRES_PASSWORD'] = pg_pwd
     if pg_db is not None:
         app.config['DBBACT_POSTGRES_DATABASE'] = pg_db
-    if seq_trans_api is not None:
-        app.config['DBBACT_SEQUENCE_TRANSLATOR_ADDR'] = seq_trans_api
+    # sequence translator address: the seq_trans_api parameter, then the DBBACT_SEQUENCE_TRANSLATOR_ADDR env. variable, then the server type default
+    if seq_trans_api is not True:
+        # an explicit address. None or False disables the sequence translator
+        app.config['DBBACT_SEQUENCE_TRANSLATOR_ADDR'] = seq_trans_api or None
+    elif not app.config.get('DBBACT_SEQUENCE_TRANSLATOR_ADDR'):
+        # no env. variable, so use the server type default (set below)
+        app.config['DBBACT_SEQUENCE_TRANSLATOR_ADDR'] = True
 
     debug(6, 'the final server_type is %s' % app.config.get('DBBACT_SERVER_TYPE'))
 
@@ -247,9 +252,10 @@ def gunicorn(server_type=None, pg_host=None, pg_port=None, pg_db=None, pg_user=N
         elif app.config.get('DBBACT_SERVER_TYPE') == 'its-develop':
             seq_trans_api = 'http://127.0.0.1:5021'
         else:
-            debug(6, 'unknown server_type %s. Not using sequence translator')
+            debug(6, 'unknown server_type %s. Not using sequence translator' % app.config.get('DBBACT_SERVER_TYPE'))
             seq_trans_api = None
         app.config['DBBACT_SEQUENCE_TRANSLATOR_ADDR'] = seq_trans_api
+    debug(6, 'sequence translator address: %s' % app.config.get('DBBACT_SEQUENCE_TRANSLATOR_ADDR'))
 
     return app
 
