@@ -810,7 +810,7 @@ def get_term_onto_id_annotations(con, cur, terms, get_children=True):
     pass
 
 
-def get_term_counts(con, cur, terms, term_types=('single'), ignore_lower=False):
+def get_term_counts(con, cur, terms, term_types=('single'), ignore_lower=False, get_parents=False):
     '''Get the number of annotations and experiments containing each term in terms.
     NOTE: terms can be also term pairs (term1+term2)
 
@@ -821,7 +821,11 @@ def get_term_counts(con, cur, terms, term_types=('single'), ignore_lower=False):
     term_type:
     TODO: ignore_lower: bool, optional. TODO
         True to look for total counts combining "all"/"high" and "lower" counts
-
+    ignore_lower: bool, optional
+        True to ignore lower confidence annotations when counting
+    get_parents: bool, optional
+        True to get the counts from the ParentTermInfoTable instead of TermInfoTable
+        
     Returns
     -------
     dict of {term(str): {'total_annotations': int, 'total_experiments': int}}
@@ -834,14 +838,21 @@ def get_term_counts(con, cur, terms, term_types=('single'), ignore_lower=False):
             if cterm == '':
                 debug(4, 'empty term encountered')
                 continue
-            if cterm[0] == '-':
-                # cur.execute('SELECT exp_count, annotation_neg_count from OntologyTable WHERE description=%s', [cterm[1:]])
-                cur.execute('SELECT TotalExperiments, TotalAnnotations from TermInfoTable WHERE term=%s', [cterm])
+            # if cterm[0] == '-':
+            #     # cur.execute('SELECT exp_count, annotation_neg_count from OntologyTable WHERE description=%s', [cterm[1:]])
+            #     cur.execute('SELECT TotalExperiments, TotalAnnotations from TermInfoTable WHERE term=%s', [cterm])
+            # else:
+            #     # cur.execute('SELECT exp_count, annotationCount from OntologyTable WHERE description=%s', [cterm])
+            #     cur.execute('SELECT TotalExperiments, TotalAnnotations from TermInfoTable WHERE term=%s', [cterm])
+            if get_parents:
+                cur.execute('SELECT TotalExperiments, TotalAnnotations from ParentTermInfoTable WHERE term=%s', [cterm])
             else:
-                # cur.execute('SELECT exp_count, annotationCount from OntologyTable WHERE description=%s', [cterm])
                 cur.execute('SELECT TotalExperiments, TotalAnnotations from TermInfoTable WHERE term=%s', [cterm])
         else:
-            cur.execute('SELECT TotalExperiments, TotalAnnotations from TermInfoTable WHERE term=%s', [cterm])
+            if get_parents:
+                cur.execute('SELECT TotalExperiments, TotalAnnotations from ParentTermInfoTable WHERE term=%s', [cterm])
+            else:
+                cur.execute('SELECT TotalExperiments, TotalAnnotations from TermInfoTable WHERE term=%s', [cterm])
         if cur.rowcount == 0:
             debug(2, 'Term %s not found in ontology table' % cterm)
             continue
@@ -852,7 +863,7 @@ def get_term_counts(con, cur, terms, term_types=('single'), ignore_lower=False):
             if cres[0] is None:
                 debug(7, 'None value encountered for term %s total experiments' % cterm)
                 continue
-            if cres[0] is None:
+            if cres[1] is None:
                 debug(7, 'None value encountered for term %s total annotations' % cterm)
                 continue
             total_experiments += cres[0]

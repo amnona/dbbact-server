@@ -1272,7 +1272,7 @@ def GetFastAnnotations(con, cur, sequences, region=None, userid=0, get_term_info
         seqannotations.append((cseqpos, cseqannotationids))
     debug(2, 'got annotations. found %d unique terms' % len(all_terms))
     if get_term_info:
-        term_info = dbontology.get_term_counts(con, cur, all_terms)
+        term_info = dbontology.get_term_counts(con, cur, all_terms, get_parents=get_parents)
     else:
         term_info = {}
     debug(2, 'found %d annotations, %d annotated sequences. %d term_info' % (len(annotations), len(seqannotations), len(term_info)))
