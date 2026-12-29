@@ -19,7 +19,51 @@ from dbbact_server.utils import debug, SetDebugLevel
 __version__ = "0.9"
 
 
-def update_term_info(con, cur):
+def get_term_and_parents(cur, term_id, parents_cache, term_name_ids):
+	'''Get the ids of a term and all its parents (all levels up the ontology tree)
+
+	The same term name can appear in several ontologies with different ids. All ids sharing a name are represented by a single id,
+	so an annotation reaching the same name through several ontologies is counted only once.
+
+	Parameters
+	----------
+	cur
+	term_id: int
+		the term id (in OntologyTable)
+	parents_cache: dict of {term_id(int): set of int}
+		results for terms already encountered. Checked before querying the database, and updated with new results
+	term_name_ids: dict of {term name(str): term_id(int)}
+		the id representing each term name. Updated with new names
+
+	Returns
+	-------
+	set of int: the ids of the term and all its parents
+	'''
+	if term_id in parents_cache:
+		return parents_cache[term_id]
+	# get all the levels in one query. UNION (rather than UNION ALL) removes duplicates, so it also stops if there is a circle in the tree
+	cur.execute('''
+		WITH RECURSIVE parents(id) AS (
+			SELECT %s::integer
+			UNION
+			SELECT tree.ontologyParentId FROM OntologyTreeStructureTable tree INNER JOIN parents ON tree.ontologyId=parents.id
+		)
+		SELECT OntologyTable.id, OntologyTable.description FROM parents INNER JOIN OntologyTable ON OntologyTable.id=parents.id''', [term_id])
+	term_ids = {term_name_ids.setdefault(cres['description'], cres['id']) for cres in cur}
+	parents_cache[term_id] = term_ids
+	return term_ids
+
+
+def update_term_info(con, cur, add_parents=False):
+	'''Recalculate TermInfoTable (number of experiments / annotations for each term)
+
+	Parameters
+	----------
+	con, cur
+	add_parents: bool, optional
+		False (default) to count only the terms appearing in each annotation
+		True to count each annotation also for all the parents (in the ontology tree) of its terms
+	'''
 	cur2 = con.cursor(cursor_factory=psycopg2.extras.DictCursor)
 	debug(3, 'update_term_info started')
 	debug(2, 'dropping old TermInfoTable')
@@ -30,6 +74,10 @@ def update_term_info(con, cur):
 	term_pos_anno = defaultdict(set)
 	term_neg_anno = defaultdict(set)
 	all_term_ids = set()
+	# used only if add_parents is True
+	cur3 = con.cursor(cursor_factory=psycopg2.extras.DictCursor)
+	parents_cache = {}
+	term_name_ids = {}
 	# iterate all annotationes / annotationsdetails
 	cur.execute('SELECT id, idexp FROM AnnotationsTable')
 	for idx, cres in enumerate(cur):
@@ -40,15 +88,19 @@ def update_term_info(con, cur):
 		cur2.execute('SELECT idontology, idannotationdetail FROM AnnotationListTable WHERE idannotation=%s', [cannoid])
 		for cdres in cur2:
 			ctype = cdres['idannotationdetail']
-			ctermid = cdres['idontology']
-			all_term_ids.add(ctermid)
-			# if LOWER IN
-			if ctype == 2:
-				term_neg_exps[ctermid].add(cexp)
-				term_neg_anno[ctermid].add(cannoid)
+			if add_parents:
+				term_ids = get_term_and_parents(cur3, cdres['idontology'], parents_cache, term_name_ids)
 			else:
-				term_pos_exps[ctermid].add(cexp)
-				term_pos_anno[ctermid].add(cannoid)
+				term_ids = [cdres['idontology']]
+			for ctermid in term_ids:
+				all_term_ids.add(ctermid)
+				# if LOWER IN
+				if ctype == 2:
+					term_neg_exps[ctermid].add(cexp)
+					term_neg_anno[ctermid].add(cannoid)
+				else:
+					term_pos_exps[ctermid].add(cexp)
+					term_pos_anno[ctermid].add(cannoid)
 
 	debug(3, 'Found %d terms' % len(all_term_ids))
 	debug(2, 'adding stats to TermInfoTable')
@@ -149,6 +201,7 @@ def main(argv):
 	parser.add_argument('--password', help='postgres password', default='magNiv')
 	parser.add_argument('--proc-title', help='name of the process (to view in ps aux)')
 	parser.add_argument('--debug-level', help='debug level (1 for debug ... 9 for critical)', default=2, type=int)
+	parser.add_argument('--add-parents', help='count each annotation also for all the parent terms (in the ontology tree) of its terms', action='store_true')
 	args = parser.parse_args(argv)
 
 	SetDebugLevel(args.debug_level)
@@ -157,7 +210,7 @@ def main(argv):
 		setproctitle.setproctitle(args.proc_title)
 
 	con, cur = db_access.connect_db(database=args.database, user=args.user, password=args.password, port=args.port, host=args.host)
-	update_term_info(con, cur)
+	update_term_info(con, cur, add_parents=args.add_parents)
 
 
 if __name__ == "__main__":
