@@ -1,3 +1,16 @@
+## v2026.12.30 (2026-12-30)
+
+**Before upgrading:** run `dbbact_jobs/update_term_info.py --add-parents` on each database. It creates and fills `ParentTermInfoTable`, which `/sequences/get_fast_annotations` and `/ontology/get_term_stats` now require. To keep the counts up to date, add `-p update_term_info:add-parents:` to the `run_bg_jobs.py` command.
+
+### Feat
+
+- the term counts from `/sequences/get_fast_annotations` (when `get_parents` is true, the default) and `/ontology/get_term_stats` now also include the annotations of all descendant terms, so general terms get higher counts than before
+- add the `--add-parents` option to `dbbact_jobs/update_term_info.py`, which also counts each annotation for all the ontology ancestors of its terms, and writes these counts to the new `ParentTermInfoTable`
+
+### Fix
+
+- skip terms with a missing total annotations count when getting term counts
+
 ## v2026.12.22 (2026-12-22)
 
 ### Feat
