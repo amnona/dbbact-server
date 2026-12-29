@@ -933,6 +933,20 @@ CREATE TABLE public.terminfotable (
 ALTER TABLE public.terminfotable OWNER TO dbbact;
 
 --
+-- Name: parentterminfotable; Type: TABLE; Schema: public; Owner: dbbact
+--
+
+CREATE TABLE public.parentterminfotable (
+    term text,
+    totalexperiments integer,
+    totalannotations integer,
+    termtype text
+);
+
+
+ALTER TABLE public.parentterminfotable OWNER TO dbbact;
+
+--
 -- Name: termpairstable; Type: TABLE; Schema: public; Owner: dbbact
 --
 
@@ -1701,6 +1715,20 @@ CREATE INDEX terminfotable_term_idx ON public.terminfotable USING btree (term);
 --
 
 CREATE INDEX terminfotable_termtype_idx ON public.terminfotable USING btree (termtype);
+
+
+--
+-- Name: parentterminfotable_term_idx; Type: INDEX; Schema: public; Owner: dbbact
+--
+
+CREATE INDEX parentterminfotable_term_idx ON public.parentterminfotable USING btree (term);
+
+
+--
+-- Name: parentterminfotable_termtype_idx; Type: INDEX; Schema: public; Owner: dbbact
+--
+
+CREATE INDEX parentterminfotable_termtype_idx ON public.parentterminfotable USING btree (termtype);
 
 
 --
