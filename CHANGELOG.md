@@ -1,3 +1,16 @@
+## v2026.12.30.1 (2026-12-30)
+
+**After upgrading:** restart the server and then run `dbbact_jobs/update_ontology_parents.py` on each database, to correct the existing term counts in `OntologyTable` (see the fixes below). Avoid adding annotations while it runs.
+
+### Fix
+
+- when adding an annotation, count its "low" terms in `annotation_neg_count` instead of `annotationCount`
+- `dbbact_jobs/update_ontology_parents.py` without `--redo-all` now also calculates `annotation_neg_count` and `exp_count` correctly; it gives the same results as with `--redo-all`, so the flag no longer has an effect
+
+### Perf
+
+- `dbbact_jobs/update_ontology_parents.py` is much faster: it calculates the annotation parents and term counts inside postgres using a few bulk queries, and updates only the terms with modified counts instead of rebuilding `OntologyTable`
+
 ## v2026.12.30 (2026-12-30)
 
 **Before upgrading:** run `dbbact_jobs/update_term_info.py --add-parents` on each database. It creates and fills `ParentTermInfoTable`, which `/sequences/get_fast_annotations` and `/ontology/get_term_stats` now require. To keep the counts up to date, add `-p update_term_info:add-parents:` to the `run_bg_jobs.py` command.
