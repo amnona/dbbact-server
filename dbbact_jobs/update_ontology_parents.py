@@ -7,167 +7,129 @@ use it after adding/updating/changing an ontology in dbbbact
 import sys
 import argparse
 import setproctitle
-from collections import defaultdict
 
-import psycopg2
-
-from dbbact_server import db_access, dbannotations, dbontology
+from dbbact_server import db_access, dbannotations
 from dbbact_server.utils import debug, SetDebugLevel
 
-__version__ = "1.0"
+__version__ = "1.1"
 
 
 def update_ontology_parents_overwrite(con, cur):
-    skipped = 0
-    added = 0
-    all_parents_dict = {}
-    seq_counts = defaultdict(int)
-    annotation_counts = defaultdict(int)
-    annotation_neg_counts = defaultdict(int)
-    exp_set = defaultdict(set)
+    '''Recalculate AnnotationParentsTable and the OntologyTable counts (seqCount, annotationCount, annotation_neg_count, exp_count) for all annotations
 
+    All the calculations are done inside postgres using a small number of queries on entire tables (instead of queries for each annotation/term),
+    and only the ontology terms with modified counts are updated, so it is fast also for large ontologies (i.e. gaz).
+    Everything is done in one transaction, so if it fails the database is not changed.
+
+    Parameters
+    ----------
+    con, cur: dbBact psycopg2 database connection and cursor
+    '''
     debug(4, 'updating parents for all terms/ontologies')
-    debug(4, 'deleting all from annotationparentstable')
-    cur.execute('DELETE FROM AnnotationParentsTable')
-    debug(4, 'temporarily deleting indices on AnnotationParentsTable')
-    try:
-        cur.execute('DROP INDEX annotationparentstable_idannotation_idx')
-        cur.execute('DROP INDEX annotationparentstable_ontology_idx')
-    except:
-        con.rollback()
-        debug(7, 'failed to delete indices from AnnotationParentsTable')
+    # more memory for the sorts/joins/index creation (for this transaction only)
+    cur.execute("SET LOCAL work_mem='256MB'")
+    cur.execute("SET LOCAL maintenance_work_mem='512MB'")
 
-    # iterate over all annotations
-    cur.execute('SELECT id,seqCount,idexp from AnnotationsTable')
-    annotations = cur.fetchall()
-    debug(4, 'updating AnnotationParentsTable for %d annotations' % len(annotations))
-    for cres in annotations:
-        cid = cres['id']
-        cseqcount = cres['seqcount']
-        cexp = cres['idexp']
-        if cseqcount == 0:
-            debug(5, 'WARNING: annotation %d has no sequences in AnnotationsTable' % cid)
+    cur.execute('SELECT COUNT(*) FROM AnnotationsTable WHERE seqCount=0')
+    num_no_seqs = cur.fetchone()[0]
+    if num_no_seqs > 0:
+        debug(5, 'WARNING: %d annotations have no sequences in AnnotationsTable' % num_no_seqs)
 
-        err, annotationdetails = dbannotations.get_annotation_details_termids(con, cur, cid)
-        if err:
-            debug(6, 'error: %s' % err)
-            continue
-        debug(3, 'adding annotation %d (%d)' % (cid, added))
+    # Get all the parents (in all levels) for each term used in an annotation.
+    # The parents of a term include the term itself, and also all the terms with the same term_id (and their parents).
+    # NOTE: UNION (and not UNION ALL) removes duplicates, so it stops also if there is a circle in the ontology tree
+    debug(4, 'getting the parents for all terms used in annotations')
+    cur.execute('''
+        CREATE TEMP TABLE tmp_term_parents ON COMMIT DROP AS
+        WITH RECURSIVE used_terms AS (
+            SELECT DISTINCT idontology AS id FROM AnnotationListTable
+        ), parents(id, parent_id) AS (
+            (SELECT id, id FROM used_terms
+            UNION
+            SELECT used_terms.id, same_term.id FROM used_terms
+                JOIN OntologyTable ON OntologyTable.id = used_terms.id
+                JOIN OntologyTable same_term ON same_term.term_id = OntologyTable.term_id
+                WHERE OntologyTable.term_id <> '')
+            UNION
+            SELECT parents.id, tree.ontologyParentId FROM parents
+                JOIN OntologyTreeStructureTable tree ON tree.ontologyId = parents.parent_id
+        )
+        SELECT id, parent_id FROM parents''')
+    debug(4, 'found %d term-parent pairs' % cur.rowcount)
+    cur.execute('ANALYZE tmp_term_parents')
 
-        # add the annotation parents
-        numadded = 0
-        parentsdict = {}
-        for (cdetailtype, contologyterm) in annotationdetails:
-            contologyterm = contologyterm.lower()
-            parents = None
-            if contologyterm in all_parents_dict:
-                parents = all_parents_dict[contologyterm]
+    # DISTINCT since several terms in the same annotation can share a parent
+    debug(4, 'calculating the parents for each annotation')
+    cur.execute('''
+        CREATE TEMP TABLE tmp_annotation_parents ON COMMIT DROP AS
+        SELECT annotation_parents.idannotation, annotation_parents.annotationdetail, OntologyTable.description AS ontology, OntologyTable.term_id FROM (
+            SELECT DISTINCT AnnotationListTable.idannotation, LOWER(AnnotationDetailsTypesTable.description) AS annotationdetail, tmp_term_parents.parent_id
+            FROM AnnotationListTable
+            JOIN AnnotationDetailsTypesTable ON AnnotationDetailsTypesTable.id = AnnotationListTable.idannotationdetail
+            JOIN tmp_term_parents ON tmp_term_parents.id = AnnotationListTable.idontology
+        ) annotation_parents
+        JOIN OntologyTable ON OntologyTable.id = annotation_parents.parent_id''')
+    cur.execute('ANALYZE tmp_annotation_parents')
+    cur.execute("SELECT DISTINCT annotationdetail FROM tmp_annotation_parents WHERE annotationdetail NOT IN ('all', 'high', 'low')")
+    for cres in cur:
+        debug(6, 'annotation detail type %s not recognized' % cres['annotationdetail'])
 
-            # if we don't yet have the parents, get from table
-            if parents is None:
-                err, parents = dbontology.get_parents(con, cur, contologyterm)
-                if err:
-                    debug(6, 'error getting parents for term %s: %s' % (contologyterm, err))
-                    all_parents_dict[contologyterm] = []
-                    continue
-                all_parents_dict[contologyterm] = parents
+    debug(4, 'calculating the counts for each term')
+    cur.execute('''
+        CREATE TEMP TABLE tmp_term_counts ON COMMIT DROP AS
+        SELECT parents.term_id,
+            COALESCE(SUM(AnnotationsTable.seqcount), 0)::integer AS seqcount,
+            (COUNT(*) FILTER (WHERE parents.annotationdetail IN ('all', 'high')))::integer AS annotationcount,
+            (COUNT(*) FILTER (WHERE parents.annotationdetail = 'low'))::integer AS annotation_neg_count,
+            COUNT(DISTINCT AnnotationsTable.idexp)::integer AS exp_count
+        FROM tmp_annotation_parents parents
+        JOIN AnnotationsTable ON AnnotationsTable.id = parents.idannotation
+        GROUP BY parents.term_id''')
+    debug(4, 'found counts for %d terms' % cur.rowcount)
+    cur.execute('ANALYZE tmp_term_counts')
 
-            debug(2, 'term %s parents %s' % (contologyterm, parents))
-            if cdetailtype not in parentsdict:
-                parentsdict[cdetailtype] = parents.copy()
-            else:
-                parentsdict[cdetailtype].extend(parents)
+    # Update only the terms where the counts changed, since most of the terms are not used in any annotation
+    # (updating all the terms is very slow)
+    debug(4, 'updating the counts in OntologyTable')
+    cur.execute('''
+        UPDATE OntologyTable SET
+            seqcount = new_counts.seqcount,
+            annotationcount = new_counts.annotationcount,
+            annotation_neg_count = new_counts.annotation_neg_count,
+            exp_count = new_counts.exp_count
+        FROM (
+            SELECT terms.id,
+                COALESCE(counts.seqcount, 0) AS seqcount,
+                COALESCE(counts.annotationcount, 0) AS annotationcount,
+                COALESCE(counts.annotation_neg_count, 0) AS annotation_neg_count,
+                COALESCE(counts.exp_count, 0) AS exp_count
+            FROM OntologyTable terms LEFT JOIN tmp_term_counts counts ON counts.term_id = terms.term_id
+        ) new_counts
+        WHERE OntologyTable.id = new_counts.id
+            AND (OntologyTable.seqcount, OntologyTable.annotationcount, OntologyTable.annotation_neg_count, OntologyTable.exp_count)
+            IS DISTINCT FROM (new_counts.seqcount, new_counts.annotationcount, new_counts.annotation_neg_count, new_counts.exp_count)''')
+    debug(4, 'updated the counts of %d terms' % cur.rowcount)
 
-        for cdetailtype, parents in parentsdict.items():
-            parents = list(set(parents))
-            for cpar in parents:
-                err, cparent_description, cparent_term_id = dbontology.get_name_from_id(con, cur, cpar)
-                if err:
-                    debug(7, err)
-                    continue
-                cdetailtype = cdetailtype.lower()
-                debug(1, 'adding parent %s' % cpar)
-                cur.execute('INSERT INTO AnnotationParentsTable (idAnnotation,annotationDetail,ontology, term_id) VALUES (%s,%s,%s,%s)', [cid, cdetailtype, cparent_description, cparent_term_id])
-                numadded += 1
-                # add the number of sequences and one more annotation to all the terms in this annotation (we need to update the ontology table later)
-                if cdetailtype == 'all' or cdetailtype == 'high':
-                    annotation_counts[cparent_term_id] += 1
-                elif cdetailtype == 'low':
-                    annotation_neg_counts[cparent_term_id] += 1
-                else:
-                    debug(6, 'cdetailtype %s not recognized for annotation %s' % (cdetailtype, cid))
-                exp_set[cparent_term_id].add(cexp)
-                seq_counts[cparent_term_id] += cseqcount
-
-        debug(1, "Added %d annotationparents items" % numadded)
-        added += 1
-
-    debug(4, 're-adding indexes to annotationparentstable')
-    cur.execute('CREATE INDEX annotationparentstable_idannotation_idx ON annotationparentstable(idannotation int4_ops)')
-    cur.execute('CREATE INDEX annotationparentstable_ontology_idx ON annotationparentstable(ontology text_ops)')
-
-    debug(4, 'updating the ontologytable (tmp) sequence and annotation counts for each term')
-    # we need to copy and insert new values since updating inplace is very very slow
-    # create the tmp copy but without indexes
-    cur.execute('CREATE TABLE tmp_ontologytable (LIKE ontologytable INCLUDING defaults INCLUDING constraints)')
-    insert_cur = con.cursor(cursor_factory=psycopg2.extras.DictCursor)
-    cur.execute('SELECT * FROM OntologyTable')
-    for row in cur:
-        cterm = row['term_id']
-        row['seqcount'] = seq_counts[cterm]
-        row['annotationcount'] = annotation_counts[cterm]
-        row['annotation_neg_count'] = annotation_neg_counts[cterm]
-        row['exp_count'] = len(exp_set[cterm])
-
-        cols = list(row.keys())
-        vals = [row[x] for x in cols]
-
-        insert_s = ['%s'] * len(cols)
-        insert_s = '(' + ','.join(insert_s) + ')'
-        insert_v = cols.copy()
-        insert_v.extend(vals)
-        insert_p1 = 'INSERT INTO tmp_ontologytable (%s) VALUES ' % ','.join(cols)
-        insert_cur.execute(insert_p1 + insert_s, vals)
-
-    debug(4, 'removing foreign key constraints')
-    cur.execute('ALTER TABLE annotationlisttable DROP CONSTRAINT annotationlisttable_idontology_fkey')
-    cur.execute('ALTER TABLE ontologysynonymtable DROP CONSTRAINT ontologysynonymtable_idontology_fkey')
-    cur.execute('ALTER TABLE ontologytreestructuretable DROP CONSTRAINT ontologytreestructuretable_ontologyid_fkey')
-    cur.execute('ALTER TABLE ontologytreestructuretable DROP CONSTRAINT ontologytreestructuretable_ontologyparentid_fkey')
-
-    debug(4, 'deleting old ontologytable')
-    cur.execute('DROP TABLE ontologytable CASCADE')
-
-    debug(4, 'renaming new tmp_ontologytable to ontologytable')
-    cur.execute('ALTER TABLE tmp_ontologytable RENAME TO ontologytable')
-
-    # also create the sequence for automatic id
-    debug(4, 'creating the ontologytable id sequence and linking')
-    try:
-        cur.execute('CREATE SEQUENCE ontologytable_id_seq')
-    except:
-        debug(2, 'the sequence ontologytable_id_seq already exists')
-    # note: we skip the sanitization since this is run locally!!!
-    cur.execute('ALTER SEQUENCE ontologytable_id_seq owner to %s' % con.get_dsn_parameters()['user'])
-    cur.execute("SELECT setval('ontologytable_id_seq', (SELECT max(id)+1 FROM ontologytable), false)")
-    cur.execute("ALTER TABLE ontologytable ALTER COLUMN id SET DEFAULT nextval('ontologytable_id_seq')")
-    # we need to set the owner of the sequence to the same owner as the database - to enable updating it
-    cur.execute('ALTER SEQUENCE ontologytable_id_seq owned by ontologytable.id')
-
-    debug(4, 'creating indices for ontologytable')
-    cur.execute('CREATE UNIQUE INDEX ontologytable_pkey ON ontologytable(id int4_ops)')
-    cur.execute('CREATE INDEX ontologytable_description_index ON ontologytable(description text_ops)')
-    cur.execute('CREATE INDEX term_id_index ON ontologytable(term_id text_ops)')
-
-    debug(4, 're-linking foreign keys to ontologytable')
-    cur.execute('ALTER TABLE annotationlisttable ADD CONSTRAINT annotationlisttable_idontology_fkey FOREIGN KEY (idontology) REFERENCES ontologytable(id)')
-    cur.execute('ALTER TABLE ontologysynonymtable ADD CONSTRAINT ontologysynonymtable_idontology_fkey FOREIGN KEY (idontology) REFERENCES ontologytable(id)')
-    cur.execute('ALTER TABLE ontologytreestructuretable ADD CONSTRAINT ontologytreestructuretable_ontologyid_fkey FOREIGN KEY (ontologyid) REFERENCES ontologytable(id)')
-    cur.execute('ALTER TABLE ontologytreestructuretable ADD CONSTRAINT ontologytreestructuretable_ontologyparentid_fkey FOREIGN KEY (ontologyparentid) REFERENCES ontologytable(id)')
+    # Replace AnnotationParentsTable last, since it is locked from here until the commit.
+    # It is faster to create the indices after filling the table
+    debug(4, 'replacing AnnotationParentsTable')
+    cur.execute('TRUNCATE TABLE AnnotationParentsTable')
+    for cindex in ['idannotation', 'ontology', 'term_id']:
+        cur.execute('DROP INDEX IF EXISTS annotationparentstable_%s_idx' % cindex)
+    cur.execute('''
+        INSERT INTO AnnotationParentsTable (idAnnotation, annotationDetail, ontology, term_id)
+        SELECT idannotation, annotationdetail, ontology, term_id FROM tmp_annotation_parents ORDER BY idannotation''')
+    num_added = cur.rowcount
+    debug(4, 'creating the indices for AnnotationParentsTable')
+    for cindex in ['idannotation', 'ontology', 'term_id']:
+        cur.execute('CREATE INDEX annotationparentstable_%s_idx ON AnnotationParentsTable (%s)' % (cindex, cindex))
 
     debug(4, 'committing')
     con.commit()
-    debug(4, 'added %d, skipped %d' % (added, skipped))
+    # update the query planner statistics
+    cur.execute('ANALYZE AnnotationParentsTable')
+    con.commit()
+    debug(4, 'added %d annotation parents' % num_added)
 
 
 def update_ontology_parents(con, cur, overwrite=True, ontology=None):
@@ -178,36 +140,20 @@ def update_ontology_parents(con, cur, overwrite=True, ontology=None):
     ----------
     con, cur: dbBact psycopg2 database connection and cursor
     overwrite : bool (optional)
-        False (default) to not overwrite existing annotation parents, True to delete all
+        True (default) to recalculate the parents and counts for all annotations (see update_ontology_parents_overwrite()), False to add parents only to annotations without parents
     ontology: str or None (optional)
         if None, update all ontologies. Otherwise, update only terms from the given ontology
     '''
     debug(4, 'updating ontology parents')
     if ontology is not None:
         raise ValueError('ontology specific operation not supported yet!')
+    if overwrite:
+        update_ontology_parents_overwrite(con, cur)
+        return
+
     skipped = 0
     added = 0
     all_parents_dict = {}
-    if overwrite:
-        if ontology is None:
-            debug(4, 'deleting old parent counts')
-            # delete the current counts since we are updating all entries (and addparents adds 1 to the counts...)
-            # another way to do it (faster in postgres 11)?
-            # alter table ontologytable drop column seqcount;
-            # alter table ontologytable drop column annotationcount;
-            # alter table ontologytable ADD COLUMN seqCount integer DEFAULT 0;
-            # alter table ontologytable ADD COLUMN annotationCount integer DEFAULT 0;
-
-            cur.execute('ALTER TABLE OntologyTable DROP COLUMN seqCount, DROP COLUMN annotationCount, DROP COLUMN annotation_neg_count')
-            debug(4, 'inserting the columns')
-            cur.execute('ALTER TABLE OntologyTable ADD COLUMN seqcount integer DEFAULT 0, ADD COLUMN annotationcount integer DEFAULT 0, ADD COLUMN annotation_neg_count integer DEFAULT 0')
-            # cur.execute('UPDATE OntologyTable SET seqCount=0, annotationCount=0')
-            debug(4, 'deleting annotationparentstable')
-            cur.execute('DELETE FROM AnnotationParentsTable')
-            debug(4, 'temporarily deleting indices on AnnotationParentsTable')
-            cur.execute('DROP INDEX annotationparentstable_idannotation_idx')
-            cur.execute('DROP INDEX annotationparentstable_ontology_idx')
-
     # iterate over all annotations
     cur.execute('SELECT id,seqCount from AnnotationsTable')
     annotations = cur.fetchall()
@@ -220,12 +166,11 @@ def update_ontology_parents(con, cur, overwrite=True, ontology=None):
         if cseqcount == 0:
             debug(5, 'WARNING: annotation %d has no sequences in AnnotationsTable' % cid)
 
-        # if not in overwrite mode, don't add parents to entries already in the table
-        if not overwrite:
-            cur.execute('SELECT idAnnotation from AnnotationParentsTable WHERE idAnnotation=%s', [cid])
-            if cur.rowcount > 0:
-                skipped += 1
-                continue
+        # don't add parents to entries already in the table
+        cur.execute('SELECT idAnnotation from AnnotationParentsTable WHERE idAnnotation=%s', [cid])
+        if cur.rowcount > 0:
+            skipped += 1
+            continue
 
         err, annotationdetails = dbannotations.get_annotation_details_termids(con, cur, cid)
         if err:
@@ -235,10 +180,6 @@ def update_ontology_parents(con, cur, overwrite=True, ontology=None):
         dbannotations.AddAnnotationParents(con, cur, cid, annotationdetails, numseqs=cseqcount, all_parents_dict=all_parents_dict, commit=False)
         added += 1
 
-    if overwrite:
-        debug(4, 'adding indexes')
-        cur.execute('CREATE INDEX annotationparentstable_idannotation_idx ON annotationparentstable(idannotation int4_ops)')
-        cur.execute('CREATE INDEX annotationparentstable_ontology_idx ON annotationparentstable(ontology text_ops)')
     debug(4, 'committing')
     con.commit()
     debug(4, 'added %d, skipped %d' % (added, skipped))
@@ -254,7 +195,7 @@ def main(argv):
     parser.add_argument('--proc-title', help='name of the process (to view in ps aux)')
     parser.add_argument('--debug-level', help='debug level (1 for debug ... 9 for critical)', default=2, type=int)
     parser.add_argument('--ontology', help='ontology to update parents for (empty to update all')
-    parser.add_argument('--redo-all', help='if set, recalculate for all ontologies/terms (slower)', action='store_true')
+    parser.add_argument('--redo-all', help='recalculate for all ontologies/terms. This is also the default, so the flag has no effect (kept for backwards compatibility)', action='store_true')
     args = parser.parse_args(argv)
 
     SetDebugLevel(args.debug_level)
@@ -263,10 +204,7 @@ def main(argv):
         setproctitle.setproctitle(args.proc_title)
 
     con, cur = db_access.connect_db(database=args.database, user=args.user, password=args.password, port=args.port, host=args.host)
-    if args.redo_all:
-        update_ontology_parents_overwrite(con, cur)
-    else:
-        update_ontology_parents(con, cur, ontology=args.ontology)
+    update_ontology_parents(con, cur, ontology=None if args.redo_all else args.ontology)
 
 
 if __name__ == "__main__":
