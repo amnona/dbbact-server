@@ -440,7 +440,7 @@ def AddAnnotationParents(con, cur, annotationid, annotationdetails, commit=True,
                 numadded += 1
                 # add the number of sequences and one more annotation to all the terms in this annotation
                 # if the detail is LOW, add 1 to the annotation_neg_count
-                if cdetailtype == 2:
+                if cdetailtype == 'low':
                     cur.execute('UPDATE OntologyTable SET seqCount = seqCount+%s, annotation_neg_count=annotation_neg_count+1 WHERE id = %s', [numseqs, cpar])
                 # otherwise, add 1 to the annotationCount
                 else:
