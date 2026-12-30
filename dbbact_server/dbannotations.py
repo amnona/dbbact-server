@@ -1196,6 +1196,7 @@ def GetFastAnnotations(con, cur, sequences, region=None, userid=0, get_term_info
     seqannotations = []
     all_terms = set()
     term_info = {}
+    parents_found = set()
 
     # set of experients we already processed (so no need to re-look at the annotations from the experiment
     # in case get_all_exp_annotations=True)
@@ -1266,11 +1267,12 @@ def GetFastAnnotations(con, cur, sequences, region=None, userid=0, get_term_info
                             if ctype == 'low':
                                 cterm = '-' + cterm
                             all_terms.add(cterm)
+                            parents_found.add(cterm)
                     # and add the annotation
                     annotations[cannotationid] = cdetails
 
         seqannotations.append((cseqpos, cseqannotationids))
-    debug(2, 'got annotations. found %d unique terms' % len(all_terms))
+    debug(2, 'got annotations. found %d unique terms, %d unique parents' % (len(all_terms), len(parents_found)))
     if get_term_info:
         term_info = dbontology.get_term_counts(con, cur, all_terms, get_parents=get_parents)
     else:
