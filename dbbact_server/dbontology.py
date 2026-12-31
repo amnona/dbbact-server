@@ -1088,7 +1088,7 @@ def get_ontology_id_from_name(con, cur, ontology_name):
     if cur.rowcount > 0:
         oid = cur.fetchone()[0]
     else:
-        msg = 'ontology name %s not found'
+        msg = 'ontology name %s not found' % ontology_name
         debug(8, msg)
         return msg, -1
     debug(1, 'found ontology id %d for ontology %s' % (oid, ontology_name))

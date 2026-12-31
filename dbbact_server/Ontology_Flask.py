@@ -515,8 +515,9 @@ def get_term_children():
     term = alldat.get('term', None)
     ontology_name = alldat.get('ontology_name', None)
     only_annotated = alldat.get('only_annotated', True)
-    if only_annotated.lower() == 'false':
-        only_annotated = False
+    # support both bool and 'true'/'false' strings
+    if isinstance(only_annotated, str):
+        only_annotated = only_annotated.lower() != 'false'
     if term is None:
         return(getdoc(cfunc))
     err, children = dbontology.get_term_children(g.con, g.cur, term, ontology_name=ontology_name, only_annotated=only_annotated)
