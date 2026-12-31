@@ -1,3 +1,14 @@
+## v2026.12.31 (2026-12-31)
+
+### Feat
+
+- add the `/ontology/get_term_list_children` endpoint, which gets the children of each term in a list of terms. It is much faster than calling `/ontology/get_term_children` for each term. If a term name appears in several ontologies (e.g. "disease"), it returns the children from all of them, whereas `/ontology/get_term_children` uses only one
+
+### Fix
+
+- `/ontology/get_term_children` no longer fails when `only_annotated` is missing or is a boolean (previously only strings worked)
+- show the ontology name in the "ontology name not found" error message
+
 ## v2026.12.30.1 (2026-12-30)
 
 **After upgrading:** restart the server and then run `dbbact_jobs/update_ontology_parents.py` on each database, to correct the existing term counts in `OntologyTable` (see the fixes below). Avoid adding annotations while it runs.
