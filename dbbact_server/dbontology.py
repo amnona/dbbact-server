@@ -1168,6 +1168,93 @@ def get_term_children(con, cur, term, ontology_name=None, only_annotated=True):
     return '', children
 
 
+def get_term_list_children(con, cur, terms, ontology_name=None, only_annotated=True):
+    '''Get all the children of each term in a list of terms. Optionally, limit to a given ontology.
+    Similar to get_term_children(), but uses batched queries: the ontology tree is read one level at a time for all the terms together,
+    so the number of queries depends on the depth of the tree and not on the number of terms/children.
+    NOTE: if a term name appears in several ontologies (i.e. "disease" in efo and doid), the children of all the matching terms are returned
+    (unlike get_term_children(), which uses only one of them).
+
+    Parameters
+    ----------
+    con,cur : database connection and cursor
+    terms: list of str
+        The terms to get the children for (i.e. ['feces', 'disease']). Not case sensitive.
+    ontology_name: str or None, optional
+        if not None, limit to children based on a give ontology name (matching OntologyNamesTable. i.e. "envo"/"uberon"/"doid"/"efo"/"gaz"/"scdb" etc.)
+    only_annotated: bool, optional
+        if True, return only child terms that appear in at least one annotation
+
+    Returns
+    -------
+    error: empty ('') if ok, otherwise the error string
+    children: dict of {term(str): dict of {termid(int): term(str)}}
+        For each input term, all the children of the term (including itself). Terms not found in OntologyTable get an empty dict.
+    '''
+    try:
+        ontology_id = None
+        if ontology_name is not None:
+            err, ontology_id = get_ontology_id_from_name(con, cur, ontology_name)
+            if err:
+                return err, {}
+
+        # get the ids matching each term name
+        term_ids = defaultdict(list)
+        cur.execute('SELECT id, description FROM OntologyTable WHERE description = ANY(%s)', [list(set(cterm.lower() for cterm in terms))])
+        for cres in cur.fetchall():
+            term_ids[cres[1]].append(cres[0])
+
+        # get the direct children of all the terms and their descendants, one tree level per query. Each id is queried only once
+        direct_children = defaultdict(list)
+        all_ids = set()
+        for cids in term_ids.values():
+            all_ids.update(cids)
+        new_ids = all_ids
+        while len(new_ids) > 0:
+            if ontology_id is None:
+                cur.execute('SELECT ontologyParentID, ontologyID FROM OntologyTreeStructureTable WHERE ontologyParentID = ANY(%s)', [list(new_ids)])
+            else:
+                cur.execute('SELECT ontologyParentID, ontologyID FROM OntologyTreeStructureTable WHERE ontologyParentID = ANY(%s) AND ontologyNameID=%s', [list(new_ids), ontology_id])
+            level_ids = set()
+            for parent_id, child_id in cur.fetchall():
+                direct_children[parent_id].append(child_id)
+                level_ids.add(child_id)
+            new_ids = level_ids - all_ids
+            all_ids = all_ids | new_ids
+
+        # get the names of all the terms we found
+        cur.execute('SELECT id, description FROM OntologyTable WHERE id = ANY(%s)', [list(all_ids)])
+        names = {cres[0]: cres[1] for cres in cur.fetchall()}
+
+        if only_annotated:
+            # keep terms with annotations, including annotations where the term is "lower in" (stored as "-term")
+            unique_names = set(names.values())
+            info_terms = list(unique_names) + ['-' + cname for cname in unique_names]
+            cur.execute('SELECT term FROM TermInfoTable WHERE term = ANY(%s) AND TotalAnnotations > 0', [info_terms])
+            annotated = set(cres[0] for cres in cur.fetchall())
+            names = {cid: cname for cid, cname in names.items() if cname in annotated or '-' + cname in annotated}
+    except psycopg2.DatabaseError as e:
+        msg = 'error %s encountered in get_term_list_children' % e
+        debug(7, msg)
+        return msg, {}
+
+    # collect the descendants of each term (in memory)
+    children = {}
+    for cterm in terms:
+        to_check = list(term_ids.get(cterm.lower(), []))
+        if len(to_check) == 0:
+            debug(4, 'term %s not found' % cterm)
+        found_ids = set(to_check)
+        while len(to_check) > 0:
+            for child_id in direct_children.get(to_check.pop(), []):
+                if child_id not in found_ids:
+                    found_ids.add(child_id)
+                    to_check.append(child_id)
+        children[cterm] = {cid: names[cid] for cid in found_ids if cid in names}
+    debug(3, 'found %d total children for %d terms' % (len(names), len(children)))
+    return '', children
+
+
 def get_parents_trees(con, cur, term, max_trees=20):
     '''Get trees for all parents of a given term
     Get at most max_trees (before subset removal)

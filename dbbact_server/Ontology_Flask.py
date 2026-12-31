@@ -524,6 +524,56 @@ def get_term_children():
     return json.dumps({'terms': children})
 
 
+@Ontology_Flask_Obj.route('/ontology/get_term_list_children', methods=['GET', 'POST'])
+@auto.doc()
+def get_term_list_children():
+    """
+    Title: get_term_list_children
+    Description : Get all ontology children of each term in a list of terms (faster than calling get_term_children for each term)
+    URL: ontology/get_term_list_children
+    Method: GET, POST
+    URL Params:
+    Data Params: JSON
+        {
+            terms: list of str
+                the terms to get the children for (i.e. ['feces', 'disease']). Not case sensitive
+            ontology_name: str or None, optional
+                limit results only to children in the given ontolgy (i.e. 'doid')
+            only_annotated: bool, optional (default = True)
+                if True, get only children that appear in at least one annotation
+        }
+    Success Response:
+        Code : 200
+        Content :
+        {
+            terms : dict of {term(str): dict of {termid (int): term(str)}}
+                for each input term, the child terms of the term (including itself). if only_annotated is not False, only returns child terms that appear in at least 1 annotation.
+                Terms that do not exist in dbBact get an empty dict.
+                If a term name appears in several ontologies (i.e. 'disease'), returns the children from all of them.
+        }
+    Details :
+        Validation:
+    """
+    debug(3, 'get_term_list_children', request)
+    cfunc = get_term_list_children
+    alldat = request.get_json(silent=True)
+    if not isinstance(alldat, dict) or alldat.get('terms') is None:
+        return (getdoc(cfunc), 400)
+    terms = alldat['terms']
+    if not isinstance(terms, list) or not all(isinstance(cterm, str) for cterm in terms):
+        return ('terms parameter must be a list of str', 400)
+    ontology_name = alldat.get('ontology_name')
+    only_annotated = alldat.get('only_annotated', True)
+    # also support 'true'/'false' strings (as in get_term_children)
+    if isinstance(only_annotated, str):
+        only_annotated = only_annotated.lower() != 'false'
+    err, children = dbontology.get_term_list_children(g.con, g.cur, terms, ontology_name=ontology_name, only_annotated=only_annotated)
+    if err:
+        debug(6, err)
+        return ('Problem getting term children. error=%s' % err, 400)
+    return json.dumps({'terms': children})
+
+
 @Ontology_Flask_Obj.route('/ontology/get_term_parent_tree', methods=['GET', 'POST'])
 @auto.doc()
 def get_term_parent_tree_flask():
